@@ -4,11 +4,9 @@ import plotly.express as px
 import requests
 from dotenv import load_dotenv
 import os
-import urllib3
 from pathlib import Path  # <-- ADICIONADO AQUI
 
 # Desabilita aviso de SSL
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 load_dotenv()
 
 # 1. CONFIGURAÇÃO DA PÁGINA
@@ -152,51 +150,76 @@ st.divider()
 st.subheader("3. Recomendações Estratégicas (Prescritiva)")
 st.markdown("A IA formula hipóteses, valida com os dados e propõe melhorias.")
 
+def chave_groq() -> str:
+    """Chave da Groq: variável de ambiente (local) ou Secrets do Streamlit Cloud."""
+    chave = os.getenv("GROQ_API_KEY", "")
+    if not chave:
+        try:
+            chave = st.secrets.get("GROQ_API_KEY", "")
+        except Exception:
+            chave = ""
+    return chave
+
+
+# O relatório depende só do resumo dos dados, que não muda entre visitantes.
+# Com o cache, a Groq é chamada no máximo 1 vez a cada 6 horas: ninguém consegue
+# esgotar a cota da chave clicando no botão sem parar.
+@st.cache_data(ttl=6 * 60 * 60, show_spinner=False)
+def gerar_relatorio(resumo: str) -> tuple[bool, str]:
+    api_key = chave_groq()
+    if not api_key:
+        return False, "Relatório indisponível: chave da IA não configurada."
+
+    prompt = f"""
+    Você é um consultor sênior de operações do iFood. 
+    Analise os dados e traga a realidade operacional brasileira (ex: trânsito de São Paulo, chuvas de verão, etc.).
+
+    Dados:
+    {resumo}
+
+    Instruções OBRIGATÓRIAS:
+    1. IDIOMA: Português do Brasil (pt-BR). Sem emojis.
+    2. NÃO use "Percentil 25/75". Use "Pedidos mais rápidos/lentos".
+    3. Formate números com vírgula decimal.
+    
+    Estrutura do Relatório:
+    
+    **1. Levantamento de Hipóteses (Contexto Brasil):**
+    - Liste 3 hipóteses de negócio aplicáveis ao Brasil (ex: "A chuva de verão em SP aumenta o tempo em X%").
+    
+    **2. Validação e Diagnóstico:**
+    - Valide ou refute cada hipótese com base nos dados e correlações.
+    
+    **3. Causa Raiz:**
+    - Explique o motivo operacional (ex: trânsito, restaurante, distância).
+    
+    **4. Propostas de Melhoria:**
+    - 3 ações práticas baseadas nos dados.
+    """
+
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    payload = {"model": "openai/gpt-oss-120b", "messages": [{"role": "user", "content": prompt}], "temperature": 0.3}
+
+    try:
+        # verify fica no padrão (True): a conexão HTTPS é verificada e a chave não pode ser interceptada
+        response = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=60)
+    except requests.RequestException:
+        return False, "Erro de conexão com a IA. Tente novamente em instantes."
+
+    if response.status_code != 200:
+        return False, f"Erro na API: {response.status_code}"
+    return True, response.json()["choices"][0]["message"]["content"]
+
+
 if st.button("GERAR RELATÓRIO ESTRATÉGICO"):
     with st.spinner("Analisando hipóteses..."):
-        api_key = os.getenv("GROQ_API_KEY")
-        resumo = df.describe().to_string()
-        
-        # PROMPT REFORÇADO COM CONTEXTO BRASILEIRO
-        prompt = f"""
-        Você é um consultor sênior de operações do iFood. 
-        Analise os dados e traga a realidade operacional brasileira (ex: trânsito de São Paulo, chuvas de verão, etc.).
-
-        Dados:
-        {resumo}
-
-        Instruções OBRIGATÓRIAS:
-        1. IDIOMA: Português do Brasil (pt-BR). Sem emojis.
-        2. NÃO use "Percentil 25/75". Use "Pedidos mais rápidos/lentos".
-        3. Formate números com vírgula decimal.
-        
-        Estrutura do Relatório:
-        
-        **1. Levantamento de Hipóteses (Contexto Brasil):**
-        - Liste 3 hipóteses de negócio aplicáveis ao Brasil (ex: "A chuva de verão em SP aumenta o tempo em X%").
-        
-        **2. Validação e Diagnóstico:**
-        - Valide ou refute cada hipótese com base nos dados e correlações.
-        
-        **3. Causa Raiz:**
-        - Explique o motivo operacional (ex: trânsito, restaurante, distância).
-        
-        **4. Propostas de Melhoria:**
-        - 3 ações práticas baseadas nos dados.
-        """
-        
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        payload = {"model": "openai/gpt-oss-120b", "messages": [{"role": "user", "content": prompt}], "temperature": 0.3}
-        
-        try:
-            response = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, verify=False, timeout=60)
-            if response.status_code == 200:
-                texto_ia = response.json()['choices'][0]['message']['content']
-                st.markdown(texto_ia) 
-            else:
-                st.error(f"Erro na API: {response.status_code}")
-        except Exception as e:
-            st.error(f"Erro de conexão: {e}")
+        ok, texto_ia = gerar_relatorio(df.describe().to_string())
+        if ok:
+            st.markdown(texto_ia)
+        else:
+            # Erro não fica em cache por muito tempo: limpa para a próxima tentativa chamar a IA de novo
+            gerar_relatorio.clear()
+            st.error(texto_ia)
 
 # 9. SEÇÃO "SOBRE O PROJETO"
 st.markdown("""
